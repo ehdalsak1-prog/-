@@ -51,29 +51,24 @@ import {
   Loader2,
   AlertTriangle,
   RefreshCw,
-  HardDrive,
+  Save,
 } from 'lucide-react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { auth, sanitizeFirestoreId, testConnection, diagnoseConnectivity } from './firebase';
+import { sanitizeFirestoreId, testConnection, diagnoseConnectivity } from './firebase';
 import {
   SharedSyncStatus,
   SharedLedgerData,
   SyncableSnapshot,
   SyncConflictInfo,
-  MigrationRecordInfo,
   readSharedLedgerCache,
   writeSharedLedgerCache,
   readCachedActiveTabId,
   writeCachedActiveTabId,
   subscribeSharedLedger,
   subscribeSharedSlips,
-  subscribeSharedMigrations,
   fetchSingleSharedSlip,
   syncSharedChangesToFirestore,
   saveSharedSlipToCloud,
   deleteSharedSlipFromCloud,
-  downloadLocalBackupJsonFile,
-  fetchLegacyAccountCloudData,
   migrateToSharedLedger,
   mergeIncomingWithDirtyLocal,
   areSnapshotsEquivalent,
@@ -92,7 +87,6 @@ import type {
 import type { MaterialDeliveryEntry } from './components/MaterialQuantityModal';
 import {
   StoredReceiptSlip,
-  getAllSlipsFromDB,
   deleteSlipFromDB,
   clearAllSlipsFromDB,
   DEFAULT_SEED_SLIPS,
@@ -101,7 +95,6 @@ import {
   isImageFile,
 } from './utils/slipStorage';
 
-const CloudSyncModal = lazy(() => import('./components/CloudSyncModal'));
 const ExcelImportModal = lazy(() => import('./components/ExcelImportModal'));
 const ReceiptScanModal = lazy(() => import('./components/ReceiptScanModal'));
 const SlipViewerModal = lazy(() => import('./components/SlipViewerModal'));
@@ -158,14 +151,6 @@ interface ConfirmDialogState {
   onConfirm: () => void;
 }
 
-const SHEETS_STORAGE_KEY = 'field_material_sheets_v1';
-const LEGACY_V3_STORAGE_KEY = 'field_material_checklist_v3';
-const OFFICE_SEED_APPLIED_KEY = 'field_office_supplies_seeded_v1';
-const CHEONGJU_SEED_APPLIED_KEY = 'field_cheongju_yongin_seeded_v1';
-const SHEET_ORDER_GOANRI_FIRST_KEY = 'field_sheet_order_goanri_cheongju_v1';
-const SITE_NAME_KEY = 'field_site_name_v2';
-const LEGACY_SITE_NAME_KEY = 'field_site_name_v1';
-const FAVORITE_PREFS_KEY = 'field_material_favorites_v1';
 const YONGIN_ADDRESS = '경기도 용인시 처인구 백암면 고안로181번길 14-19';
 
 interface FavoritePrefsState {
@@ -255,23 +240,6 @@ function normalizeMaterialItem(rawItem: MaterialItem): MaterialItem {
   return item;
 }
 
-function normalizeLoadedSheets(sheets: MaterialSheet[]): MaterialSheet[] {
-  return sheets.map((sheet) => {
-    let items = Array.isArray(sheet.items) ? sheet.items.map(normalizeMaterialItem) : [];
-    // If 고안리공장 sheet has 0 items from old empty state, populate with seed items
-    if (
-      (sheet.id === 'sheet-yongin-direct' || sheet.name.includes('고안리')) &&
-      items.length === 0
-    ) {
-      items = createGoanriSheet().items;
-    }
-    return {
-      ...sheet,
-      items,
-    };
-  });
-}
-
 const createDefaultSheets = (legacyItems: MaterialItem[] = []): MaterialSheet[] => [
   createGoanriSheet(),
   createCheongjuYonginSheet(),
@@ -351,6 +319,7 @@ function enforceGoanriCheongjuSheetOrder(list: MaterialSheet[]): MaterialSheet[]
 export default function App() {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const qtyInputRef = useRef<HTMLInputElement | null>(null);
+  const dateFilterInputRef = useRef<HTMLInputElement | null>(null);
 
   // Isolated Shared Ledger Cache (strictly separate from legacy personal LocalStorage, read-only preview until server verifies)
   const [initialCache] = useState(() => readSharedLedgerCache());
@@ -375,24 +344,10 @@ export default function App() {
   } | null>(null);
   const [syncConflicts, setSyncConflicts] = useState<SyncConflictInfo[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
-  const [showCloudSyncModal, setShowCloudSyncModal] = useState<boolean>(false);
   const [syncRetryTrigger, setSyncRetryTrigger] = useState<number>(0);
   const [listenerRetryTrigger, setListenerRetryTrigger] = useState<number>(0);
-  const [migrationCheckTick, setMigrationCheckTick] = useState<number>(0);
-  const [migrationsList, setMigrationsList] = useState<MigrationRecordInfo[]>([]);
   const [hasFullSlipsLoaded, setHasFullSlipsLoaded] = useState<boolean>(false);
   const [slipViewerLoading, setSlipViewerLoading] = useState<boolean>(false);
-
-  // Silent read-only detection of legacy per-user cloud archive if this admin browser still holds a legacy session
-  const [legacyAccountData, setLegacyAccountData] = useState<{
-    uid: string;
-    email: string;
-    siteName: string;
-    sheets: MaterialSheet[];
-    slips: StoredReceiptSlip[];
-    favoritePinnedKeys: string[];
-    favoriteMutedAutoKeys: string[];
-  } | null>(null);
 
   const lastSyncedSnapshotRef = useRef<SyncableSnapshot | null>(null);
   const preServerCacheSnapshotRef = useRef<SyncableSnapshot | null>(
@@ -448,9 +403,10 @@ export default function App() {
 
   // Search, Filter, Pagination & View State
   const [searchTerm, setSearchTerm] = useState('');
+  const [selectedDateFilter, setSelectedDateFilter] = useState<string>('');
   const [viewMode, setViewMode] = useState<'card' | 'table'>('table');
   const [sortOrder, setSortOrder] = useState<
-    'created' | 'date_asc' | 'newest' | 'name' | 'quantity'
+    'created' | 'date_asc' | 'date_desc' | 'newest' | 'name' | 'quantity'
   >('created');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(100);
@@ -563,23 +519,6 @@ export default function App() {
     spec: string;
   } | null>(null);
 
-  // Read-only snapshot of legacy LocalStorage / IndexedDB slips for one-time admin migration (never auto-uploaded)
-  const [localBackupSlips, setLocalBackupSlips] = useState<StoredReceiptSlip[]>(() => {
-    try {
-      if (typeof window !== 'undefined' && localStorage.getItem('field_backup_slips_cleared') === 'true') {
-        return [];
-      }
-      const existing = localStorage.getItem('field_backup_slips_v1');
-      if (existing) {
-        const parsed = JSON.parse(existing);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return [];
-  });
-
   latestLocalSnapshotRef.current = {
     siteName,
     favoritePinnedKeys: favoritePrefs.pinnedKeys,
@@ -637,10 +576,10 @@ export default function App() {
     }
   }, [activeTabId, searchTerm]);
 
-  // Reset pagination to page 1 when switching tabs, searching, sorting, or changing page size
+  // Reset pagination to page 1 when switching tabs, searching, filtering by date, sorting, or changing page size
   useEffect(() => {
     setCurrentPage(1);
-  }, [activeTabId, searchTerm, sortOrder, pageSize]);
+  }, [activeTabId, searchTerm, selectedDateFilter, sortOrder, pageSize]);
 
   // Real-time staged subscription to the single shared company ledger (no login required, non-blocking)
   useEffect(() => {
@@ -807,12 +746,11 @@ export default function App() {
     };
   }, [listenerRetryTrigger]);
 
-  // Lazy subscription for full slips list (attached ONLY when SlipArchive, AttachSlip, ReceiptScan, or CloudSync opens)
+  // Lazy subscription for full slips list (attached ONLY when SlipArchive, AttachSlip, or ReceiptScan opens)
   useEffect(() => {
     const shouldAttach =
       showSlipArchiveModal ||
       Boolean(attachingTarget) ||
-      showCloudSyncModal ||
       showReceiptScanModal ||
       slipsSubscribedRef.current;
 
@@ -833,65 +771,107 @@ export default function App() {
     return () => {
       unsubSlips();
     };
-  }, [showSlipArchiveModal, attachingTarget, showCloudSyncModal, showReceiptScanModal]);
+  }, [showSlipArchiveModal, attachingTarget, showReceiptScanModal]);
 
-  // Separated migration history & legacy recovery check (loaded ONLY when CloudSyncModal opens or ledger is uninitialized)
-  useEffect(() => {
-    const needsMigrationInspection =
-      showCloudSyncModal ||
-      (isSharedCloudReady && hasVerifiedServerData && !sharedData?.cloudExists);
-    if (!needsMigrationInspection) return;
+  const executeCloudDiffSync = async (
+    nextSnap: SyncableSnapshot
+  ): Promise<'saved' | 'already_saved' | 'queued' | 'conflict' | 'error' | 'not_ready'> => {
+    const prevSnap = lastSyncedSnapshotRef.current;
+    if (!prevSnap || !hasVerifiedServerDataRef.current || !sharedCloudExistsRef.current) {
+      return 'not_ready';
+    }
 
-    let isMounted = true;
+    if (areSnapshotsEquivalent(nextSnap, prevSnap)) {
+      writeSharedLedgerCache(nextSnap);
+      setSyncStatus('saved');
+      setSyncError(null);
+      setConnectionDiagnostic(null);
+      setLastSyncedAt(new Date());
+      return 'already_saved';
+    }
 
-    const unsubMigrations = subscribeSharedMigrations({
-      onData: (migs) => {
-        if (isMounted) setMigrationsList(migs);
-      },
-      onError: (err) => {
-        console.error('Failed to subscribe migrations:', err);
-      },
-    });
+    if (isSyncInFlightRef.current) {
+      needsResyncAfterFlightRef.current = true;
+      return 'queued';
+    }
 
-    getAllSlipsFromDB()
-      .then((loaded) => {
-        if (isMounted && Array.isArray(loaded) && loaded.length > 0) {
-          setLocalBackupSlips(loaded);
-        }
-      })
-      .catch((e) => console.error('Failed to inspect legacy IndexedDB slips:', e));
+    isSyncInFlightRef.current = true;
+    needsResyncAfterFlightRef.current = false;
 
-    const unsubAuth = onAuthStateChanged(auth, async (legacyUser) => {
-      if (!legacyUser) {
-        if (isMounted) setLegacyAccountData(null);
-        return;
+    try {
+      const res = await syncSharedChangesToFirestore({
+        prev: prevSnap,
+        next: nextSnap,
+        knownSheetIds: knownSheetIdsRef.current,
+        knownItemIds: knownItemIdsRef.current,
+        hasWorkspaceDoc: hasWorkspaceDocRef.current,
+      });
+      knownSheetIdsRef.current = res.knownSheetIds;
+      knownItemIdsRef.current = res.knownItemIds;
+      hasWorkspaceDocRef.current = res.hasWorkspaceDoc;
+
+      if (res.conflicts.length > 0) {
+        setSyncConflicts((prev) => [...res.conflicts, ...prev].slice(0, 10));
+        setSyncStatus('conflict');
+        showToast(
+          `동시 수정 충돌 감지: '${res.conflicts[0].itemName}' 등 ${res.conflicts.length}건이 먼저 저장된 최신 데이터로 유지되었습니다.`
+        );
+        return 'conflict';
       }
-      try {
-        const fetched = await fetchLegacyAccountCloudData(legacyUser.uid);
-        if (isMounted && fetched.exists) {
-          setLegacyAccountData({
-            uid: legacyUser.uid,
-            email: legacyUser.email || '',
-            siteName: fetched.siteName,
-            sheets: fetched.sheets,
-            slips: fetched.slips,
-            favoritePinnedKeys: fetched.favoritePinnedKeys,
-            favoriteMutedAutoKeys: fetched.favoriteMutedAutoKeys,
-          });
-        } else if (isMounted) {
-          setLegacyAccountData(null);
-        }
-      } catch {
-        if (isMounted) setLegacyAccountData(null);
-      }
-    });
 
-    return () => {
-      isMounted = false;
-      unsubMigrations();
-      unsubAuth();
-    };
-  }, [showCloudSyncModal, isSharedCloudReady, hasVerifiedServerData, sharedData?.cloudExists]);
+      const revEntries = Object.entries(res.updatedRevisions || {});
+      let finalSyncedSnap: SyncableSnapshot = nextSnap;
+      if (revEntries.length > 0) {
+        const revMap = new Map(revEntries);
+        const updatedSnap: SyncableSnapshot = {
+          ...nextSnap,
+          sheets: nextSnap.sheets.map((sh) => ({
+            ...sh,
+            items: sh.items.map((it) => {
+              const safeId = sanitizeFirestoreId(it.id, 'mat');
+              const nextRev = revMap.get(safeId);
+              return nextRev !== undefined ? { ...it, revision: nextRev } : it;
+            }),
+          })),
+        };
+        finalSyncedSnap = updatedSnap;
+        lastSyncedSnapshotRef.current = updatedSnap;
+        setSheets((currSheets) =>
+          currSheets.map((sh) => ({
+            ...sh,
+            items: sh.items.map((it) => {
+              const safeId = sanitizeFirestoreId(it.id, 'mat');
+              const nextRev = revMap.get(safeId);
+              return nextRev !== undefined && (it.revision ?? 1) < nextRev
+                ? { ...it, revision: nextRev }
+                : it;
+            }),
+          }))
+        );
+      } else {
+        lastSyncedSnapshotRef.current = nextSnap;
+      }
+
+      writeSharedLedgerCache(finalSyncedSnap);
+      setSyncStatus('saved');
+      setSyncError(null);
+      setConnectionDiagnostic(null);
+      setLastSyncedAt(new Date());
+      return 'saved';
+    } catch (err: any) {
+      console.error('Shared ledger diff sync failed:', err);
+      setSyncStatus('error');
+      setSyncError(err?.message || '공용 대장 저장에 실패했습니다.');
+      diagnoseConnectivity(err?.message).then((diag) => setConnectionDiagnostic(diag));
+      return 'error';
+    } finally {
+      isSyncInFlightRef.current = false;
+      if (needsResyncAfterFlightRef.current) {
+        needsResyncAfterFlightRef.current = false;
+        setSyncRetryTrigger((t) => t + 1);
+      }
+    }
+  };
 
   // Debounced per-item diff auto-sync to shared Cloud Firestore (STRICTLY blocked until real server data is verified so cache never overwrites server)
   useEffect(() => {
@@ -923,86 +903,9 @@ export default function App() {
       window.clearTimeout(cloudSyncTimerRef.current);
     }
 
-    cloudSyncTimerRef.current = window.setTimeout(async () => {
-      if (isSyncInFlightRef.current) {
-        needsResyncAfterFlightRef.current = true;
-        return;
-      }
-      const prevSnap = lastSyncedSnapshotRef.current;
-      if (!prevSnap) return;
-
-      isSyncInFlightRef.current = true;
-      needsResyncAfterFlightRef.current = false;
-
-      try {
-        const res = await syncSharedChangesToFirestore({
-          prev: prevSnap,
-          next: nextSnap,
-          knownSheetIds: knownSheetIdsRef.current,
-          knownItemIds: knownItemIdsRef.current,
-          hasWorkspaceDoc: hasWorkspaceDocRef.current,
-        });
-        knownSheetIdsRef.current = res.knownSheetIds;
-        knownItemIdsRef.current = res.knownItemIds;
-        hasWorkspaceDocRef.current = res.hasWorkspaceDoc;
-
-        if (res.conflicts.length > 0) {
-          setSyncConflicts((prev) => [...res.conflicts, ...prev].slice(0, 10));
-          setSyncStatus('conflict');
-          showToast(
-            `동시 수정 충돌 감지: '${res.conflicts[0].itemName}' 등 ${res.conflicts.length}건이 먼저 저장된 최신 데이터로 유지되었습니다.`
-          );
-        } else {
-          const revEntries = Object.entries(res.updatedRevisions || {});
-          let finalSyncedSnap: SyncableSnapshot = nextSnap;
-          if (revEntries.length > 0) {
-            const revMap = new Map(revEntries);
-            const updatedSnap: SyncableSnapshot = {
-              ...nextSnap,
-              sheets: nextSnap.sheets.map((sh) => ({
-                ...sh,
-                items: sh.items.map((it) => {
-                  const safeId = sanitizeFirestoreId(it.id, 'mat');
-                  const nextRev = revMap.get(safeId);
-                  return nextRev !== undefined ? { ...it, revision: nextRev } : it;
-                }),
-              })),
-            };
-            finalSyncedSnap = updatedSnap;
-            lastSyncedSnapshotRef.current = updatedSnap;
-            setSheets((currSheets) =>
-              currSheets.map((sh) => ({
-                ...sh,
-                items: sh.items.map((it) => {
-                  const safeId = sanitizeFirestoreId(it.id, 'mat');
-                  const nextRev = revMap.get(safeId);
-                  return nextRev !== undefined && (it.revision ?? 1) < nextRev
-                    ? { ...it, revision: nextRev }
-                    : it;
-                }),
-              }))
-            );
-          } else {
-            lastSyncedSnapshotRef.current = nextSnap;
-          }
-          writeSharedLedgerCache(finalSyncedSnap);
-          setSyncStatus('saved');
-          setSyncError(null);
-          setConnectionDiagnostic(null);
-          setLastSyncedAt(new Date());
-        }
-      } catch (err: any) {
-        console.error('Shared ledger diff sync failed:', err);
-        setSyncStatus('error');
-        setSyncError(err?.message || '공용 대장 저장에 실패했습니다.');
-        diagnoseConnectivity(err?.message).then((diag) => setConnectionDiagnostic(diag));
-      } finally {
-        isSyncInFlightRef.current = false;
-        if (needsResyncAfterFlightRef.current) {
-          needsResyncAfterFlightRef.current = false;
-          setSyncRetryTrigger((t) => t + 1);
-        }
-      }
+    cloudSyncTimerRef.current = window.setTimeout(() => {
+      cloudSyncTimerRef.current = null;
+      void executeCloudDiffSync(nextSnap);
     }, 320);
 
     return () => {
@@ -1040,71 +943,8 @@ export default function App() {
       console.error('Shared slip Firebase Storage upload failed:', err);
       setSyncStatus('error');
       setSyncError(err?.message || '전표 이미지 Storage 업로드 중 오류가 발생했습니다.');
-      showToast('전표 이미지 공용 저장소에 업로드하지 못했습니다. 상단 동기화 상태를 확인해주세요.');
+      showToast('전표 이미지 공용 저장소에 업로드하지 못했습니다. 상단 저장 상태를 확인해주세요.');
     }
-  };
-
-  // Read legacy LocalStorage + IndexedDB slips strictly read-only for admin backup/migration
-  const readLegacyLocalPayload = () => {
-    let localSheetsList: MaterialSheet[] = [];
-    let localSite = '신규 발주 자재 반입 관리';
-    let localFavs: FavoritePrefsState = { pinnedKeys: [], mutedAutoKeys: [] };
-    let hasLegacyKeys = false;
-
-    try {
-      const rawSheets = localStorage.getItem(SHEETS_STORAGE_KEY);
-      if (rawSheets) {
-        const parsed = JSON.parse(rawSheets);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          localSheetsList = normalizeLoadedSheets(parsed);
-          hasLegacyKeys = true;
-        }
-      } else {
-        const rawV3 = localStorage.getItem(LEGACY_V3_STORAGE_KEY);
-        if (rawV3) {
-          const parsedV3 = JSON.parse(rawV3);
-          if (Array.isArray(parsedV3) && parsedV3.length > 0) {
-            localSheetsList = createDefaultSheets(parsedV3);
-            hasLegacyKeys = true;
-          }
-        }
-      }
-    } catch {
-      localSheetsList = [];
-    }
-
-    try {
-      const sName = localStorage.getItem(SITE_NAME_KEY) || localStorage.getItem(LEGACY_SITE_NAME_KEY);
-      if (sName) localSite = sName;
-    } catch {
-      // ignore
-    }
-
-    try {
-      const rawFavs = localStorage.getItem(FAVORITE_PREFS_KEY);
-      if (rawFavs) {
-        const parsedFavs = JSON.parse(rawFavs);
-        localFavs = {
-          pinnedKeys: Array.isArray(parsedFavs?.pinnedKeys) ? parsedFavs.pinnedKeys : [],
-          mutedAutoKeys: Array.isArray(parsedFavs?.mutedAutoKeys) ? parsedFavs.mutedAutoKeys : [],
-        };
-      }
-    } catch {
-      // ignore
-    }
-
-    if (localBackupSlips.length > 0) {
-      hasLegacyKeys = true;
-    }
-
-    return {
-      siteName: localSite,
-      favoritePinnedKeys: localFavs.pinnedKeys,
-      favoriteMutedAutoKeys: localFavs.mutedAutoKeys,
-      sheets: localSheetsList,
-      slips: localBackupSlips,
-      hasLegacyLocalKeys: hasLegacyKeys,
-    };
   };
 
   const handleRetrySharedSync = async () => {
@@ -1125,174 +965,71 @@ export default function App() {
     }
   };
 
-  const handleDownloadCurrentBackup = () => {
-    sharedSubRef.current?.requestAllSheets();
-    const legacy = readLegacyLocalPayload();
-    const useShared = Boolean(sharedData?.cloudExists && sheets.length > 0);
-    downloadLocalBackupJsonFile({
-      source: useShared ? 'shared_ledger_snapshot' : 'local_storage_snapshot',
-      siteName: useShared ? siteName : legacy.siteName,
-      favoritePinnedKeys: useShared ? favoritePrefs.pinnedKeys : legacy.favoritePinnedKeys,
-      favoriteMutedAutoKeys: useShared
-        ? favoritePrefs.mutedAutoKeys
-        : legacy.favoriteMutedAutoKeys,
-      sheets: useShared ? sheets : legacy.sheets,
-      slips: useShared ? slips : legacy.slips,
-    });
-    showToast('전체 대장 데이터 백업 파일(.json)이 다운로드되었습니다.');
-  };
-
-  const handleMigrateLocalStorage = async (downloadBackupFirst: boolean) => {
-    const local = readLegacyLocalPayload();
-    if (!local.hasLegacyLocalKeys) {
-      throw new Error('이 브라우저에 이전할 기존 LocalStorage 자료가 없습니다.');
-    }
-    if (downloadBackupFirst) {
-      downloadLocalBackupJsonFile({
-        source: 'pre_migration_local_storage',
-        siteName: local.siteName,
-        favoritePinnedKeys: local.favoritePinnedKeys,
-        favoriteMutedAutoKeys: local.favoriteMutedAutoKeys,
-        sheets: local.sheets,
-        slips: local.slips,
-      });
-    }
-    setSyncStatus('saving');
-    setSyncError(null);
-    const res = await migrateToSharedLedger({
-      migrationId: 'mig_local_primary_v1',
-      sourceType: 'local_storage',
-      sourceLabel: '기존 브라우저 LocalStorage 자료',
-      sourceData: local,
-      currentShared: sharedData,
-    });
-    setMigrationCheckTick((n) => n + 1);
-    setSyncStatus('saved');
-    setLastSyncedAt(new Date());
-    showToast(
-      `공용 대장 이전 완료! (시트 ${res.migratedSheetsCount}개 · 신규 자재 ${res.migratedItemsCount}건 · 전표 ${res.migratedSlipsCount}장)`
-    );
-    return res;
-  };
-
-  const handleMigrateLegacyAccount = async (downloadBackupFirst: boolean) => {
-    if (!legacyAccountData) {
-      throw new Error('감지된 기존 계정 클라우드 자료가 없습니다.');
-    }
-    if (downloadBackupFirst) {
-      downloadLocalBackupJsonFile({
-        source: `pre_migration_legacy_uid_${legacyAccountData.uid}`,
-        siteName: legacyAccountData.siteName,
-        favoritePinnedKeys: legacyAccountData.favoritePinnedKeys,
-        favoriteMutedAutoKeys: legacyAccountData.favoriteMutedAutoKeys,
-        sheets: legacyAccountData.sheets,
-        slips: legacyAccountData.slips,
-      });
-    }
-    setSyncStatus('saving');
-    setSyncError(null);
-    const res = await migrateToSharedLedger({
-      migrationId: `mig_legacy_uid_${legacyAccountData.uid.slice(0, 60)}`,
-      sourceType: 'legacy_uid',
-      sourceLabel: `기존 계정(${legacyAccountData.email || legacyAccountData.uid}) 클라우드 자료`,
-      sourceData: legacyAccountData,
-      currentShared: sharedData,
-    });
-    setMigrationCheckTick((n) => n + 1);
-    setSyncStatus('saved');
-    setLastSyncedAt(new Date());
-    showToast(
-      `계정 자료 공용 대장 이전 완료! (시트 ${res.migratedSheetsCount}개 · 신규 자재 ${res.migratedItemsCount}건 · 전표 ${res.migratedSlipsCount}장)`
-    );
-    return res;
-  };
-
-  const handleMigrateJsonBackupFile = async (file: File) => {
-    const text = await file.text();
-    let parsed: any;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error('올바른 .json 백업 파일 형식이 아닙니다.');
-    }
-    if (!parsed || !Array.isArray(parsed.sheets)) {
-      throw new Error('백업 파일에 시트(sheets) 데이터가 포함되어 있지 않습니다.');
-    }
-    const fingerprint = sanitizeFirestoreId(
-      `${parsed.backedUpAt || file.name}_${parsed.sheets.length}`,
-      'json'
-    ).slice(0, 72);
-    const sourceData = {
-      siteName: String(parsed.siteName || '신규 발주 자재 반입 관리'),
-      favoritePinnedKeys: Array.isArray(parsed.favoritePinnedKeys)
-        ? parsed.favoritePinnedKeys
-        : [],
-      favoriteMutedAutoKeys: Array.isArray(parsed.favoriteMutedAutoKeys)
-        ? parsed.favoriteMutedAutoKeys
-        : [],
-      sheets: normalizeLoadedSheets(parsed.sheets),
-      slips: Array.isArray(parsed.slips) ? parsed.slips : [],
-    };
-    setSyncStatus('saving');
-    setSyncError(null);
-    const res = await migrateToSharedLedger({
-      migrationId: `mig_json_${fingerprint}`,
-      sourceType: 'json_backup',
-      sourceLabel: `백업 파일 (${file.name})`,
-      sourceData,
-      currentShared: sharedData,
-    });
-    setMigrationCheckTick((n) => n + 1);
-    setSyncStatus('saved');
-    setLastSyncedAt(new Date());
-    showToast(
-      `백업 파일 공용 이전 완료! (시트 ${res.migratedSheetsCount}개 · 신규 자재 ${res.migratedItemsCount}건 · 전표 ${res.migratedSlipsCount}장)`
-    );
-    return res;
-  };
-
   const handleInitializeFreshSharedLedger = async () => {
     setSyncStatus('saving');
     setSyncError(null);
-    await migrateToSharedLedger({
-      migrationId: 'mig_fresh_seed_v1',
-      sourceType: 'fresh_seed',
-      sourceLabel: '기본 양식 공용 대장 시작',
-      sourceData: {
-        siteName: '신규 발주 자재 반입 관리',
-        favoritePinnedKeys: [],
-        favoriteMutedAutoKeys: [],
-        sheets: createDefaultSheets([]),
-        slips: DEFAULT_SEED_SLIPS,
-      },
-      currentShared: sharedData,
-    });
-    setMigrationCheckTick((n) => n + 1);
-    setSyncStatus('saved');
-    setLastSyncedAt(new Date());
-    showToast('기본 양식으로 공용 클라우드 대장이 생성되었습니다!');
+    try {
+      await migrateToSharedLedger({
+        migrationId: 'mig_fresh_seed_v1',
+        sourceType: 'fresh_seed',
+        sourceLabel: '기본 양식 공용 대장 시작',
+        sourceData: {
+          siteName: '신규 발주 자재 반입 관리',
+          favoritePinnedKeys: [],
+          favoriteMutedAutoKeys: [],
+          sheets: createDefaultSheets([]),
+          slips: DEFAULT_SEED_SLIPS,
+        },
+        currentShared: sharedData,
+      });
+      setSyncStatus('saved');
+      setLastSyncedAt(new Date());
+      showToast('공용 클라우드 대장이 생성되었습니다!');
+    } catch (err: any) {
+      setSyncStatus('error');
+      setSyncError(err?.message || '공용 대장 시작 중 오류가 발생했습니다.');
+      showToast('공용 대장 생성에 실패했습니다. 잠시 후 다시 시도해주세요.');
+    }
   };
 
-  const handleClearLegacyLocalAfterMigration = async () => {
-    if (migrationsList.length === 0 && (!sharedData || sharedData.migrations.length === 0)) {
-      showToast('공용 대장 이전 완료가 확인된 후에만 기존 로컬 임시저장을 정리할 수 있습니다.');
+  const handleSaveNow = async () => {
+    if (!isSharedCloudReady || !hasVerifiedServerDataRef.current) {
+      showToast('서버 연결을 확인한 후 저장합니다...');
+      await handleRetrySharedSync();
       return;
     }
-    try {
-      localStorage.removeItem(SHEETS_STORAGE_KEY);
-      localStorage.removeItem(LEGACY_V3_STORAGE_KEY);
-      localStorage.removeItem(SITE_NAME_KEY);
-      localStorage.removeItem(LEGACY_SITE_NAME_KEY);
-      localStorage.removeItem(FAVORITE_PREFS_KEY);
-      localStorage.removeItem('field_backup_slips_v1');
-      localStorage.removeItem('field_backup_slips_cleared');
-      await clearAllSlipsFromDB();
-      setLocalBackupSlips([]);
-      setMigrationCheckTick((n) => n + 1);
-      showToast('기존 로컬 임시저장 데이터가 정리되었습니다. (이전 직전 백업 스냅샷은 유지됩니다)');
-    } catch (err) {
-      console.error('Failed to clear legacy local storage:', err);
-      showToast('로컬 임시저장 정리 중 오류가 발생했습니다.');
+
+    if (!sharedCloudExistsRef.current) {
+      await handleInitializeFreshSharedLedger();
+      return;
+    }
+
+    if (cloudSyncTimerRef.current) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+
+    writeCachedActiveTabId(activeTabId);
+
+    const nextSnap: SyncableSnapshot = latestLocalSnapshotRef.current || {
+      siteName,
+      favoritePinnedKeys: favoritePrefs.pinnedKeys,
+      favoriteMutedAutoKeys: favoritePrefs.mutedAutoKeys,
+      sheets,
+    };
+
+    setSyncStatus('saving');
+    setSyncError(null);
+
+    const outcome = await executeCloudDiffSync(nextSnap);
+    if (outcome === 'saved') {
+      showToast('공용 클라우드에 저장되었습니다.');
+    } else if (outcome === 'already_saved') {
+      showToast('모든 변경사항이 공용 클라우드에 저장되었습니다.');
+    } else if (outcome === 'queued') {
+      showToast('저장 중입니다. 잠시 후 최신 내용으로 자동 반영됩니다.');
+    } else if (outcome === 'error') {
+      showToast('저장에 실패했습니다. 연결 상태를 확인 후 다시 시도해주세요.');
     }
   };
 
@@ -1618,11 +1355,15 @@ export default function App() {
   const compareItemsForSort = (
     a: MaterialItem,
     b: MaterialItem,
-    mode: 'created' | 'date_asc' | 'newest' | 'name' | 'quantity'
+    mode: 'created' | 'date_asc' | 'date_desc' | 'newest' | 'name' | 'quantity'
   ): number => {
-    if (mode === 'date_asc') {
-      const cmp = (a.date || '').localeCompare(b.date || '');
-      return cmp !== 0 ? cmp : 0;
+    if (mode === 'date_asc' || mode === 'date_desc') {
+      const da = (a.date || '').trim();
+      const db = (b.date || '').trim();
+      if (!da && !db) return 0;
+      if (!da) return 1;
+      if (!db) return -1;
+      return mode === 'date_asc' ? da.localeCompare(db) : db.localeCompare(da);
     }
     if (mode === 'newest') return (b.createdAt ?? 0) - (a.createdAt ?? 0);
     if (mode === 'name') return a.name.localeCompare(b.name, 'ko');
@@ -1634,9 +1375,29 @@ export default function App() {
     return 0; // 'created' = exact array order in sheet.items (반입 순서)
   };
 
+  const availableDatesInView = useMemo(() => {
+    const counts = new Map<string, number>();
+    viewItemsWithSheet.forEach(({ item }) => {
+      const d = (item.date || '').trim();
+      if (d) counts.set(d, (counts.get(d) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([dateStr, count]) => ({ date: dateStr, count }));
+  }, [viewItemsWithSheet]);
+
+  const cycleDateSort = () => {
+    setSortOrder((prev) =>
+      prev === 'date_asc' ? 'date_desc' : prev === 'date_desc' ? 'created' : 'date_asc'
+    );
+  };
+
   const filteredEntries = useMemo(() => {
     const q = searchTerm.toLowerCase().trim();
+    const targetDate = selectedDateFilter.trim();
     const result = viewItemsWithSheet.filter(({ item, sheetName }) => {
+      const matchesDate = !targetDate || (item.date || '').trim() === targetDate;
+      if (!matchesDate) return false;
       return (
         !q ||
         item.name.toLowerCase().includes(q) ||
@@ -1653,7 +1414,7 @@ export default function App() {
     }
 
     return [...result].sort((a, b) => compareItemsForSort(a.item, b.item, sortOrder));
-  }, [viewItemsWithSheet, searchTerm, sortOrder]);
+  }, [viewItemsWithSheet, searchTerm, selectedDateFilter, sortOrder]);
 
   const totalPages = Math.max(1, Math.ceil(filteredEntries.length / pageSize));
   const safeCurrentPage = Math.min(currentPage, totalPages);
@@ -3447,77 +3208,80 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 overflow-x-auto max-w-full">
-            {/* Real-Time Shared Sync Status & Admin Backup/Migration Trigger (No Login UI) */}
-            <div className="inline-flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  syncStatus === 'error' || syncStatus === 'conflict'
-                    ? void handleRetrySharedSync()
-                    : setShowCloudSyncModal(true)
-                }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                  syncStatus === 'cached_checking'
-                    ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                    : syncStatus === 'saving' || syncStatus === 'connecting'
-                    ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                    : syncStatus === 'saved'
-                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                    : syncStatus === 'conflict'
-                    ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
-                    : 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100'
-                }`}
-                title={
-                  syncStatus === 'cached_checking'
-                    ? '저장된 공용 대장 캐시를 먼저 표시하고 서버의 최신 데이터를 확인하는 중입니다'
-                    : syncStatus === 'error'
-                    ? `연결/저장 오류 (${syncError || ''}) · 클릭하여 다시 연결/재시도`
-                    : syncStatus === 'conflict'
-                    ? '동시 수정 충돌 감지 · 클릭하여 다시 시도 또는 백업/관리 창 열기'
-                    : lastSyncedAt
-                    ? `공용 대장 실시간 동기화됨 (${lastSyncedAt.toLocaleTimeString('ko-KR')})`
-                    : '공용 대장 연결 중'
-                }
-              >
-                {syncStatus === 'cached_checking' ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span className="hidden sm:inline">저장 자료 · 최신 확인 중</span>
-                    <span className="sm:hidden">확인 중</span>
-                  </>
-                ) : syncStatus === 'saving' || syncStatus === 'connecting' ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>{syncStatus === 'connecting' ? '연결 중' : '저장 중'}</span>
-                  </>
-                ) : syncStatus === 'saved' ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>저장 완료</span>
-                  </>
-                ) : syncStatus === 'conflict' ? (
-                  <>
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>충돌 감지</span>
-                    <RefreshCw className="w-3 h-3 ml-0.5" />
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>{hasVerifiedServerData ? '저장 실패' : '연결 실패'}</span>
-                    <RefreshCw className="w-3 h-3 ml-0.5" />
-                  </>
-                )}
-              </button>
+            {/* Real-Time Save Status + Direct Save Button */}
+            <div className="inline-flex items-center gap-1.5 shrink-0">
+              {syncStatus === 'error' || syncStatus === 'conflict' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRetrySharedSync()}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    syncStatus === 'conflict'
+                      ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                      : 'bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100'
+                  }`}
+                  title={
+                    syncStatus === 'error'
+                      ? `연결/저장 오류 (${syncError || ''}) · 클릭하여 다시 시도`
+                      : '동시 수정 충돌 감지 · 클릭하여 다시 동기화'
+                  }
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>
+                    {syncStatus === 'conflict'
+                      ? '충돌 감지'
+                      : hasVerifiedServerData
+                      ? '저장 실패'
+                      : '연결 실패'}
+                  </span>
+                  <RefreshCw className="w-3 h-3 ml-0.5" />
+                </button>
+              ) : (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap shrink-0 ${
+                    syncStatus === 'cached_checking'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : syncStatus === 'saving' || syncStatus === 'connecting'
+                      ? 'bg-blue-50 text-blue-700 border-blue-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}
+                  title={
+                    lastSyncedAt
+                      ? `마지막 저장: ${lastSyncedAt.toLocaleTimeString('ko-KR')}`
+                      : '공용 클라우드 연결 상태'
+                  }
+                >
+                  {syncStatus === 'cached_checking' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span className="hidden sm:inline">최신 확인 중</span>
+                    </>
+                  ) : syncStatus === 'saving' || syncStatus === 'connecting' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>{syncStatus === 'connecting' ? '연결 중' : '저장 중'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">저장됨</span>
+                    </>
+                  )}
+                </span>
+              )}
 
               <button
                 type="button"
-                onClick={() => setShowCloudSyncModal(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                title="공용 대장 백업(.json) 및 관리자 1회 이전 관리"
+                onClick={() => void handleSaveNow()}
+                disabled={syncStatus === 'saving'}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                title="현재 대장의 변경사항을 공용 클라우드에 즉시 저장"
               >
-                <HardDrive className="w-3.5 h-3.5 text-blue-600" />
-                <span className="hidden lg:inline">백업 · 이전</span>
+                {syncStatus === 'saving' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{syncStatus === 'saving' ? '저장 중...' : '저장'}</span>
               </button>
             </div>
 
@@ -3671,27 +3435,20 @@ export default function App() {
               <Cloud className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div>
                 <div className="font-bold">
-                  아직 공용 클라우드 대장이 초기화되지 않았습니다.
+                  아직 공용 클라우드 대장이 시작되지 않았습니다.
                 </div>
                 <p className="text-amber-800 mt-0.5">
-                  새 접속자의 로컬 자료가 자동으로 합쳐지지 않도록 보호되고 있습니다. 관리자가 기존 자료를 백업·이전하거나 기본 양식으로 시작해주세요.
+                  아래 버튼을 누르면 공용 클라우드 대장이 생성되어 바로 입력·저장할 수 있습니다.
                 </p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowCloudSyncModal(true)}
-                className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold whitespace-nowrap transition-colors"
-              >
-                백업 및 공용 대장 이전
-              </button>
-              <button
-                type="button"
                 onClick={() => void handleInitializeFreshSharedLedger()}
-                className="px-3.5 py-2 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold whitespace-nowrap transition-colors"
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold whitespace-nowrap transition-colors"
               >
-                기본 양식으로 시작
+                공용 대장 시작
               </button>
             </div>
           </div>
@@ -3710,10 +3467,13 @@ export default function App() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowCloudSyncModal(true)}
-                className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-bold"
+                onClick={() => {
+                  setSyncConflicts([]);
+                  void handleSaveNow();
+                }}
+                className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
               >
-                상세 보기
+                다시 저장
               </button>
               <button
                 type="button"
@@ -4727,6 +4487,17 @@ export default function App() {
               <span className="font-bold text-slate-900">
                 반입 상세 대장 ({filteredEntries.length}건)
               </span>
+              {selectedDateFilter && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDateFilter('')}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold hover:bg-emerald-100"
+                >
+                  <Calendar className="w-3 h-3" />
+                  <span>반입일자: {selectedDateFilter}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
               {searchTerm && (
                 <button
                   type="button"
@@ -4743,7 +4514,7 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 sm:flex-initial sm:w-64">
+              <div className="relative flex-1 sm:flex-initial sm:w-56">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
                   type="text"
@@ -4763,11 +4534,109 @@ export default function App() {
                 )}
               </div>
 
+              {/* 해당 반입일자 품목만 필터링 */}
+              <div
+                className={`relative inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition-colors ${
+                  selectedDateFilter
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-white border-slate-300 text-slate-700'
+                }`}
+                title="선택한 반입일자의 품목만 모아보기"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = dateFilterInputRef.current;
+                    if (!el) return;
+                    if (typeof el.showPicker === 'function') {
+                      el.showPicker();
+                    } else {
+                      el.focus();
+                      el.click();
+                    }
+                  }}
+                  className={`p-0.5 rounded transition-colors shrink-0 ${
+                    selectedDateFilter
+                      ? 'text-emerald-600 hover:bg-emerald-200/60'
+                      : 'text-slate-500 hover:bg-slate-100 hover:text-blue-600'
+                  }`}
+                  title="달력에서 날짜 직접 선택"
+                  aria-label="달력에서 반입일자 직접 선택"
+                >
+                  <Calendar className="w-3.5 h-3.5" />
+                </button>
+                <input
+                  ref={dateFilterInputRef}
+                  type="date"
+                  value={selectedDateFilter}
+                  onChange={(e) => setSelectedDateFilter(e.target.value)}
+                  className="sr-only"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                />
+                <select
+                  value={selectedDateFilter}
+                  onChange={(e) => setSelectedDateFilter(e.target.value)}
+                  className="bg-transparent py-1 text-xs font-medium outline-none max-w-[165px]"
+                  aria-label="반입일자별 품목 필터"
+                >
+                  <option value="">전체 날짜 보기</option>
+                  {selectedDateFilter &&
+                    !availableDatesInView.some((d) => d.date === selectedDateFilter) && (
+                      <option value={selectedDateFilter}>
+                        {selectedDateFilter} (0건)
+                      </option>
+                    )}
+                  {availableDatesInView.map((d) => (
+                    <option key={d.date} value={d.date}>
+                      {d.date} ({d.count}건)
+                    </option>
+                  ))}
+                </select>
+                {selectedDateFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDateFilter('')}
+                    className="p-0.5 rounded text-emerald-700 hover:bg-emerald-200/70"
+                    title="반입일자 필터 해제"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {/* 반입일자별 순서 나열 토글 버튼 */}
+              <button
+                type="button"
+                onClick={cycleDateSort}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  sortOrder === 'date_asc' || sortOrder === 'date_desc'
+                    ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 shadow-2xs'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+                title="클릭하여 반입일자 순서로 나열 (빠른순 → 최신순 → 기본순)"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>
+                  {sortOrder === 'date_asc'
+                    ? '반입일자 ↑빠른순'
+                    : sortOrder === 'date_desc'
+                    ? '반입일자 ↓최신순'
+                    : '반입일자순 정렬'}
+                </span>
+              </button>
+
               <select
                 value={sortOrder}
                 onChange={(e) =>
                   setSortOrder(
-                    e.target.value as 'created' | 'date_asc' | 'newest' | 'name' | 'quantity'
+                    e.target.value as
+                      | 'created'
+                      | 'date_asc'
+                      | 'date_desc'
+                      | 'newest'
+                      | 'name'
+                      | 'quantity'
                   )
                 }
                 className="px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-700 outline-none focus:ring-2 focus:ring-blue-100"
@@ -4775,6 +4644,7 @@ export default function App() {
               >
                 <option value="created">반입 순서 (직접 변경)</option>
                 <option value="date_asc">반입일자 빠른순</option>
+                <option value="date_desc">반입일자 최신순</option>
                 <option value="name">품목명 가나다순</option>
                 <option value="quantity">반입 수량 많은순</option>
                 <option value="newest">최근 등록순</option>
@@ -4946,7 +4816,11 @@ export default function App() {
           <div className="bg-white rounded-xl border border-slate-200 p-8 sm:p-12 text-center">
             <Boxes className="w-12 h-12 text-slate-300 mx-auto mb-3" />
             <h3 className="text-base font-bold text-slate-800">
-              {searchTerm
+              {selectedDateFilter && searchTerm
+                ? `'${selectedDateFilter}' 및 '${searchTerm}' 조건에 맞는 자재가 없습니다`
+                : selectedDateFilter
+                ? `'${selectedDateFilter}' 반입일자에 등록된 자재가 없습니다`
+                : searchTerm
                 ? '검색 조건에 맞는 자재가 없습니다'
                 : activeTabId === FAVORITE_MATERIALS_TAB_ID
                 ? '아직 통합보기 [자재]에 등록된 즐겨찾기 품목이 없습니다'
@@ -4955,21 +4829,34 @@ export default function App() {
                 : '등록된 자재가 없습니다'}
             </h3>
             <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-              {searchTerm
-                ? '검색어를 지우면 전체 반입 목록이 다시 표시됩니다.'
+              {selectedDateFilter || searchTerm
+                ? '필터 조건을 해제하면 전체 반입 목록이 다시 표시됩니다.'
                 : activeTabId === FAVORITE_MATERIALS_TAB_ID
                 ? '각 시트 표의 자재 품목명 옆 별표(☆)를 누르면 해당 품목이 이곳 통합보기 [자재]로 자동 모여 총 반입 수량을 바로 확인할 수 있습니다.'
                 : '상단 폼에서 직접 입력하거나, 만들어 두신 엑셀 표(.xlsx / 복사·붙여넣기)를 한 번에 가져올 수 있습니다.'}
             </p>
 
-            {searchTerm ? (
-              <button
-                type="button"
-                onClick={() => setSearchTerm('')}
-                className="mt-4 px-3.5 py-2 text-xs font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
-              >
-                검색 초기화
-              </button>
+            {selectedDateFilter || searchTerm ? (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {selectedDateFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDateFilter('')}
+                    className="px-3.5 py-2 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors"
+                  >
+                    반입일자 필터 해제
+                  </button>
+                )}
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchTerm('')}
+                    className="px-3.5 py-2 text-xs font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
+                  >
+                    검색 초기화
+                  </button>
+                )}
+              </div>
             ) : activeTabId === FAVORITE_MATERIALS_TAB_ID ? (
               <button
                 type="button"
@@ -5025,7 +4912,25 @@ export default function App() {
                     {isIntegratedView && (
                       <th className="py-3 px-3 min-w-[140px]">시트 구분</th>
                     )}
-                    <th className="py-3 px-3 w-32">반입일자</th>
+                    <th className="py-3 px-3 w-32">
+                      <button
+                        type="button"
+                        onClick={cycleDateSort}
+                        className="inline-flex items-center justify-center gap-1 hover:text-amber-300 transition-colors"
+                        title="클릭하여 반입일자순 정렬 (빠른순 → 최신순 → 기본순)"
+                      >
+                        <span>반입일자</span>
+                        <span className="no-print inline-flex items-center">
+                          {sortOrder === 'date_asc' ? (
+                            <ChevronUp className="w-3.5 h-3.5 text-amber-300" />
+                          ) : sortOrder === 'date_desc' ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-amber-300" />
+                          ) : (
+                            <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                          )}
+                        </span>
+                      </button>
+                    </th>
                     <th className="py-3 px-3 min-w-[120px]">구매처</th>
                     <th className="py-3 px-4 min-w-[240px]">자재 품목명</th>
                     <th className="py-3 px-3 min-w-[125px] bg-slate-800 text-amber-300 font-bold whitespace-nowrap">
@@ -6667,32 +6572,6 @@ export default function App() {
             );
           })()}
 
-        {showCloudSyncModal && (
-          <CloudSyncModal
-            isOpen={showCloudSyncModal}
-            onClose={() => setShowCloudSyncModal(false)}
-            syncStatus={syncStatus}
-            syncError={syncError}
-            syncConflicts={syncConflicts}
-            lastSyncedAt={lastSyncedAt}
-            onRetrySync={() => void handleRetrySharedSync()}
-            onDismissConflicts={() => {
-              setSyncConflicts([]);
-              setSyncStatus('saved');
-            }}
-            sharedData={sharedData}
-            slipsCountOverride={headerSlipCount}
-            migrationsOverride={migrationsList}
-            localData={readLegacyLocalPayload()}
-            legacyAccountData={legacyAccountData}
-            onDownloadCurrentBackup={handleDownloadCurrentBackup}
-            onMigrateLocalStorage={handleMigrateLocalStorage}
-            onMigrateLegacyAccount={handleMigrateLegacyAccount}
-            onMigrateJsonBackupFile={handleMigrateJsonBackupFile}
-            onInitializeFreshSharedLedger={handleInitializeFreshSharedLedger}
-            onClearLegacyLocalAfterMigration={handleClearLegacyLocalAfterMigration}
-          />
-        )}
       </Suspense>
 
       {/* Floating Gemini AI Chatbot Trigger Button */}
